@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 import aiohttp
@@ -211,7 +212,31 @@ class Bot(commands.Bot):
         await payload.context.reply("une erreur est survenue, désolé.")
 
 
-async def main() -> None:
+class EventSubLost(RuntimeError):
+    """A twitchio EventSub websocket died in the background and won't come back."""
+
+
+def _watch_websocket_failures(loop: asyncio.AbstractEventLoop, failed: asyncio.Event) -> None:
+    """Flag `failed` when an EventSub websocket task dies with an unhandled error.
+
+    twitchio reconnects its websocket in a fire-and-forget task. If that fails
+    (e.g. a DNS outage while re-subscribing), the exception only surfaces as
+    "Task exception was never retrieved" and the bot keeps running without
+    receiving any chat message or redemption. Nothing else tells us, so we hook
+    the loop's exception handler to notice it and trigger a restart.
+    """
+
+    def handler(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        loop.default_exception_handler(context)
+        future = context.get("future")
+        coro = future.get_coro() if isinstance(future, asyncio.Task) else None
+        if "Websocket" in getattr(coro, "__qualname__", ""):
+            failed.set()
+
+    loop.set_exception_handler(handler)
+
+
+def _setup_logging() -> None:
     # The Windows console defaults to cp1252: a track title containing an emoji
     # or non-latin characters would otherwise crash logging.
     for stream in (sys.stdout, sys.stderr):
@@ -225,18 +250,67 @@ async def main() -> None:
     )
     twitchio.utils.setup_logging(level=logging.INFO)
 
+
+async def main() -> None:
     # Logging must be configured before this: _seed_from_env logs on success,
     # and that line would otherwise be silently dropped (no handler yet).
     DATA_DIR.mkdir(exist_ok=True)
     _seed_from_env(DATA_DIR / ".tio.tokens.json", "TIO_TOKENS_JSON")
     _seed_from_env(DATA_DIR / "custom_commands.json", "CUSTOM_COMMANDS_JSON")
 
+    failed = asyncio.Event()
+    _watch_websocket_failures(asyncio.get_running_loop(), failed)
+
     async with aiohttp.ClientSession() as session, Bot(session=session) as bot:
-        await bot.start()
+        runner = asyncio.create_task(bot.start())
+        watcher = asyncio.create_task(failed.wait())
+        done, _ = await asyncio.wait({runner, watcher}, return_when=asyncio.FIRST_COMPLETED)
+
+        if runner in done:
+            watcher.cancel()
+            runner.result()  # re-raises if bot.start() crashed
+            return
+
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        raise EventSubLost("EventSub websocket lost")
+
+
+RESTART_MIN_DELAY = 5
+RESTART_MAX_DELAY = 60
+# A run lasting at least this long counts as healthy: the backoff starts over.
+HEALTHY_RUN_SECONDS = 300
+
+
+def run_forever() -> None:
+    """Run the bot, restarting it with a backoff whenever it crashes.
+
+    Covers network blips (DNS, Twitch outages) without needing a supervisor.
+    A restart policy on the container (see README) still covers hard crashes.
+    """
+    _setup_logging()
+    delay = RESTART_MIN_DELAY
+    while True:
+        started = time.monotonic()
+        try:
+            asyncio.run(main())
+            return
+        except KeyboardInterrupt:
+            print("Shutting down.")
+            return
+        except Exception:
+            LOGGER.exception("Bot crashed")
+
+        if time.monotonic() - started >= HEALTHY_RUN_SECONDS:
+            delay = RESTART_MIN_DELAY
+        LOGGER.warning("Restarting in %ds...", delay)
+        try:
+            time.sleep(delay)
+        except KeyboardInterrupt:
+            print("Shutting down.")
+            return
+        delay = min(delay * 2, RESTART_MAX_DELAY)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("Shutting down.")
+    run_forever()

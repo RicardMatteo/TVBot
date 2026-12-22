@@ -118,7 +118,7 @@ tracking each file individually.
 
 ```bash
 docker build -t tvbot .
-docker run -d --name tvbot -p 4343:4343 \
+docker run -d --name tvbot --restart unless-stopped -p 4343:4343 \
   -v "$(pwd)/.env:/app/.env" \
   -v "$(pwd)/data:/app/data" \
   tvbot
